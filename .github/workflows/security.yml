@@ -1,0 +1,168 @@
+name: Security
+
+# Copia ligera del workflow de seguridad de la organizacion para los repos PUBLICOS.
+# GitHub no deja usar en un repo publico un workflow guardado en un repo privado, asi que los repos publicos
+# usan este (regla de organizacion "Require workflows to pass before merging").
+# Hace lo mismo que el de los repos privados salvo la revision de logica con Claude, que necesita un secreto
+# de la organizacion y no debe ejecutarse con codigo de forks.
+#
+# Politica:
+# - Codigo: bloquea hallazgos de severidad ERROR en los ficheros que toca la PR (Semgrep).
+# - Secretos: bloquea secretos nuevos en los commits de la PR (Gitleaks).
+# - Dependencias: bloquea vulnerabilidades criticas si la PR toca manifiestos o lockfiles.
+# - Workflows de GitHub Actions: bloquea hallazgos de severidad alta (zizmor).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  semgrep:
+    name: Semgrep (codigo e infraestructura)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      SEMGREP_SEND_METRICS: "off"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Instalar Semgrep
+        run: pipx install semgrep
+      - name: Analizar el repo completo
+        run: |
+          semgrep scan \
+            --config p/default --config p/security-audit --config p/owasp-top-ten \
+            --config p/javascript --config p/typescript --config p/php --config p/python \
+            --config p/dockerfile --config p/terraform --config p/kubernetes --config p/github-actions \
+            --severity ERROR --metrics=off --quiet \
+            --json --output "$RUNNER_TEMP/semgrep.json" \
+            --exclude node_modules --exclude .next --exclude vendor --exclude dist --exclude build
+      - name: Bloquear lo que toca la PR
+        run: |
+          git diff --name-only "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt" || true
+          python3 - <<'PY'
+          import json, os, sys
+          tmp = os.environ["RUNNER_TEMP"]
+          changed = {l.strip() for l in open(tmp + "/changed.txt") if l.strip()}
+          data = json.load(open(tmp + "/semgrep.json"))
+          block, legacy = [], []
+          for r in data.get("results", []):
+              (block if r["path"] in changed else legacy).append(r)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          def line(r):
+              return "%s:%s %s" % (r["path"], r["start"]["line"], r["check_id"].split(".")[-1])
+          out = ["### Semgrep", "Bloquean (ficheros de esta PR): %d" % len(block), "Heredados (otros ficheros, no bloquean): %d" % len(legacy), ""]
+          for r in block:
+              print("::error file=%s,line=%s::%s" % (r["path"], r["start"]["line"], r["extra"]["message"].replace("\n", " ")[:300]))
+              out.append("- BLOQUEA " + line(r))
+          for r in legacy[:50]:
+              out.append("- heredado " + line(r))
+          if summary:
+              open(summary, "a").write("\n".join(out) + "\n")
+          print("\n".join(out))
+          sys.exit(1 if block else 0)
+          PY
+
+  gitleaks:
+    name: Gitleaks (secretos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.21.2"
+      GITLEAKS_SHA256: "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba"
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Instalar Gitleaks (version fijada y huella comprobada)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" gitleaks
+          ./gitleaks version
+      - name: Buscar secretos en los commits de la PR
+        run: ./gitleaks git --redact --no-banner -v --log-opts="${BASE_SHA}..${HEAD_SHA}"
+
+  dependencias:
+    name: Dependencias (auditoria nativa)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Auditar dependencias (bloquea solo si la PR toca dependencias)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Una vulnerabilidad critica heredada no debe bloquear una PR que no toca dependencias.
+          # Si la PR toca manifiestos o lockfiles, se bloquea. Si no se puede calcular el diff, se trata
+          # como "toca dependencias" (falla cerrado). El checkout trae el historial completo y no hace falta fetch.
+          if cambios=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
+            tocadas=$(printf '%s\n' "$cambios" | grep -Ec '(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|composer\.json|composer\.lock|requirements\.txt)$' || true)
+          else
+            tocadas=1
+          fi
+          echo "Ficheros de dependencias tocados por la PR: ${tocadas:-0}"
+          found=0; fail=0
+          while IFS= read -r f; do
+            d=$(dirname "$f"); found=1; echo "== pnpm: $d"
+            (cd "$d" && npx --yes pnpm@10 audit --prod --audit-level critical) || fail=1
+          done < <(find . -name pnpm-lock.yaml -not -path '*/node_modules/*')
+          while IFS= read -r f; do
+            d=$(dirname "$f"); [ -f "$d/pnpm-lock.yaml" ] && continue; found=1; echo "== npm: $d"
+            (cd "$d" && npm audit --omit=dev --audit-level=critical) || fail=1
+          done < <(find . -name package-lock.json -not -path '*/node_modules/*')
+          while IFS= read -r f; do
+            d=$(dirname "$f"); found=1; echo "== composer: $d"
+            (cd "$d" && composer audit --locked) || fail=1
+          done < <(find . -name composer.lock -not -path '*/vendor/*' -not -path '*/node_modules/*')
+          if [ "$found" = "0" ]; then echo "Sin pnpm, npm ni composer: nada que auditar."; fi
+          if [ "$fail" = "1" ] && [ "${tocadas:-0}" = "0" ]; then
+            echo "::warning::Hay vulnerabilidades criticas heredadas en dependencias; no bloquea porque la PR no toca dependencias."
+            exit 0
+          fi
+          exit $fail
+      - name: Python (informe, no bloquea)
+        continue-on-error: true
+        run: |
+          for f in $(find . -name requirements.txt -not -path '*/node_modules/*' -not -path '*/.venv/*'); do
+            pipx run pip-audit -r "$f" || true
+          done
+
+  workflows:
+    name: zizmor (workflows de GitHub Actions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Revisar workflows del repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -d .github/workflows ]; then echo "El repo no tiene workflows."; exit 0; fi
+          cat > "$RUNNER_TEMP/zizmor.yml" <<'CFG'
+          rules:
+            unpinned-uses:
+              config:
+                policies:
+                  "*": ref-pin
+          CFG
+          pipx run --spec zizmor==1.33.1 zizmor --config "$RUNNER_TEMP/zizmor.yml" --min-severity high .github/workflows
